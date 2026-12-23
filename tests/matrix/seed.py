@@ -1,4 +1,4 @@
-"""Seed a throwaway Odoo (14 to 20) for the version-matrix tests.
+"""Seed a throwaway Odoo (16 to 20) for the version-matrix tests.
 
 Piped into ``odoo shell`` by odoo_matrix.sh. Prints one ``MATRIX_JSON:`` line with
 the logins and API keys it created. Test data only.
