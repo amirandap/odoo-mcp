@@ -90,3 +90,6 @@ crash.log
 
 # Node (reviewer kit CLI deps)
 node_modules/
+
+# Version-matrix test servers
+.odoo-matrix/
