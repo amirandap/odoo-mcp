@@ -1,4 +1,4 @@
-"""Odoo XML-RPC client and utilities."""
+"""Odoo client and utilities."""
 
 from .client import OdooClient
 from .exceptions import (
@@ -13,9 +13,11 @@ from .exceptions import (
     map_connection_error,
     map_odoo_fault,
 )
+from .version import OdooVersion
 
 __all__ = [
     "OdooClient",
+    "OdooVersion",
     # Exceptions
     "OdooError",
     "OdooAuthenticationError",
