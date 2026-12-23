@@ -5,10 +5,32 @@ Run with: pytest tests/unit/test_odoo_client.py -v -m unit
 """
 
 import asyncio
+import json
+import threading
+import xmlrpc.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock
 from xmlrpc.client import Fault
 
 import pytest
+
+from odoo_mcp_server.config import Settings, validate_settings
+from odoo_mcp_server.odoo.client import OdooClient
+from odoo_mcp_server.odoo.exceptions import (
+    OdooAuthenticationError,
+    OdooConnectionError,
+    OdooError,
+    OdooPermissionError,
+    OdooRecordNotFoundError,
+    OdooServerError,
+    OdooTimeoutError,
+    OdooValidationError,
+    map_connection_error,
+    map_json2_error,
+    map_odoo_fault,
+)
+from odoo_mcp_server.odoo.json2 import named_arguments
+from odoo_mcp_server.odoo.version import OdooVersion
 
 pytestmark = [pytest.mark.unit, pytest.mark.odoo]
 
@@ -39,7 +61,7 @@ class TestOdooErrorHandling:
         """UserError fault should map to OdooValidationError."""
         from odoo_mcp_server.odoo.exceptions import OdooValidationError, map_odoo_fault
 
-        fault = Fault(1, "UserError: Date must be in the future")
+        fault = Fault(2, "Date must be in the future")
         error = map_odoo_fault(fault)
 
         assert isinstance(error, OdooValidationError)
@@ -53,7 +75,7 @@ class TestOdooErrorHandling:
             map_odoo_fault,
         )
 
-        fault = Fault(2, "MissingError: Record does not exist")
+        fault = Fault(2, "Record does not exist or has been deleted.\n(Record: res.partner(7,), User: 2)")
         error = map_odoo_fault(fault)
 
         assert isinstance(error, OdooRecordNotFoundError)
@@ -63,7 +85,7 @@ class TestOdooErrorHandling:
         """AccessError fault should map to OdooPermissionError."""
         from odoo_mcp_server.odoo.exceptions import OdooPermissionError, map_odoo_fault
 
-        fault = Fault(4, "AccessError: You don't have access to this record")
+        fault = Fault(4, "You don't have access to this record")
         error = map_odoo_fault(fault)
 
         assert isinstance(error, OdooPermissionError)
@@ -73,7 +95,7 @@ class TestOdooErrorHandling:
         """ValidationError fault should map to OdooValidationError."""
         from odoo_mcp_server.odoo.exceptions import OdooValidationError, map_odoo_fault
 
-        fault = Fault(1, "ValidationError: Required field missing")
+        fault = Fault(2, "Required field missing")
         error = map_odoo_fault(fault)
 
         assert isinstance(error, OdooValidationError)
@@ -116,6 +138,477 @@ class TestOdooErrorHandling:
         assert response["error"].get("field") == "start_date"
 
 
+TRACEBACK = """Traceback (most recent call last):
+  File "/usr/lib/python3/dist-packages/odoo/service/model.py", line 159, in execute_cr
+    result = odoo.api.call_kw(recs, method, args, kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3/dist-packages/odoo/x.py", line 5, in parse
+    raise {name}("...")
+{name}: {message}
+"""
+
+
+class TestFaultMessages:
+    """What the end user sees for the faults of a real Odoo."""
+
+    def test_user_error_is_not_a_missing_record(self):
+        """Code 2 is any UserError, not only MissingError."""
+        error = map_odoo_fault(Fault(2, "You cannot delete a posted invoice."))
+
+        assert type(error) is OdooValidationError
+        assert error.message == "You cannot delete a posted invoice."
+
+    @pytest.mark.parametrize("text", [
+        "Record does not exist or has been deleted.\n(Record: res.partner(7,), User: 2)",
+        "El registro no existe o ha sido eliminado.\n(Registro: res.partner(7, 8), Usuario: 2)",
+        "One of the documents you are trying to access has been deleted, please try again after refreshing."
+        "\n\n(Document type: res.partner, Operation: write, Records: [7, 8], User: 2)",
+        "你正尝试修改的记录已经被删除(文档类型：联系人).\n\n(记录: [7], 用户: 2)",
+    ])
+    def test_missing_record_in_any_language(self, text):
+        assert type(map_odoo_fault(Fault(2, text))) is OdooRecordNotFoundError
+
+    @pytest.mark.parametrize("text", [
+        "Leave these days free (1, 2)",
+        "Invoice INV/2025/7 (total: 12) is already paid",
+        "Not enough stock.\n(Chair: 3, Table: 2)",
+    ])
+    def test_other_parentheses_are_not_missing_records(self, text):
+        assert type(map_odoo_fault(Fault(2, text))) is OdooValidationError
+
+    def test_redirect_warning_shows_only_its_message(self):
+        error = map_odoo_fault(Fault(2, "('Configure a journal first.', 12, 'Go to journals', None)"))
+
+        assert error.message == "Configure a journal first."
+
+    def test_multiline_access_error_is_kept_whole(self):
+        text = "You are not allowed to create 'Contact' (res.partner) records.\n\nContact your administrator."
+
+        assert map_odoo_fault(Fault(4, text)).message == text
+
+    def test_wrong_field_keeps_the_sentence_and_drops_the_traceback(self):
+        text = TRACEBACK.format(name="ValueError", message="Invalid field res.partner.nope in leaf ('nope', '=', 1)")
+        error = map_odoo_fault(Fault(1, text))
+
+        assert type(error) is OdooValidationError
+        assert error.message == "Invalid field res.partner.nope in leaf ('nope', '=', 1)"
+
+    def test_internal_error_is_named_but_not_quoted(self):
+        text = TRACEBACK.format(name="psycopg2.errors.UndefinedColumn", message="column x does not exist\nLINE 1: SELECT secret")
+        error = map_odoo_fault(Fault(1, text))
+
+        assert type(error) is OdooServerError
+        assert "UndefinedColumn" in error.message
+        assert "secret" not in error.message
+
+    def test_original_fault_stays_out_of_the_response(self):
+        text = TRACEBACK.format(name="ValueError", message="Invalid field")
+        error = map_odoo_fault(Fault(1, text))
+
+        assert error.details["original_fault"] == text
+        assert error.to_mcp_response() == {"error": {"code": "VALIDATION_ERROR", "message": "Invalid field"}}
+
+    def test_connection_error_hides_the_raw_text(self):
+        error = map_connection_error(OSError("[Errno 113] No route to host 10.0.0.7"))
+
+        assert "10.0.0.7" not in str(error.to_mcp_response())
+
+    @pytest.mark.parametrize(("status", "name", "expected"), [
+        (422, "odoo.exceptions.UserError", OdooValidationError),
+        (422, "odoo.addons.acme.models.x.AcmeError", OdooValidationError),
+        (404, "odoo.exceptions.MissingError", OdooRecordNotFoundError),
+        (403, "odoo.exceptions.AccessError", OdooPermissionError),
+        (403, "odoo.exceptions.AccessDenied", OdooAuthenticationError),
+        (401, "werkzeug.exceptions.Unauthorized", OdooAuthenticationError),
+        (404, "werkzeug.exceptions.NotFound", OdooValidationError),
+        (500, "builtins.ValueError", OdooValidationError),
+        (500, "builtins.ZeroDivisionError", OdooServerError),
+    ])
+    def test_json2_errors(self, status, name, expected):
+        error = map_json2_error(status, {"name": name, "message": "Some reason", "debug": "Traceback ..."})
+
+        assert type(error) is expected
+        assert "Traceback" not in str(error.to_mcp_response())
+
+
+# =============================================================================
+# Protocols, against a local HTTP server
+# =============================================================================
+
+
+class FakeOdoo:
+    """HTTP server that records requests and answers with a handler per test."""
+
+    def __init__(self):
+        self.requests: list[tuple[str, dict, bytes]] = []
+        self.answers: dict[str, object] = {}  # path -> (status, body) or a callable(handler, body)
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                fake.requests.append((self.path, dict(self.headers), body))
+                answer = fake.answers.get(self.path, (404, b"<html>not found</html>"))
+                if callable(answer):
+                    answer = answer(self, body)
+                    if answer is None:
+                        self.close_connection = True
+                        return
+                status, content = answer
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+            do_GET = do_POST = _handle  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        threading.Thread(target=self._server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+    def version(self, *version_info):
+        self.answers["/json/version"] = (200, json.dumps({"version_info": version_info, "version": "x"}).encode())
+
+    def json2(self, path, result, status=200):
+        self.answers[f"/json/2/{path}"] = (status, json.dumps(result).encode())
+
+    def xmlrpc(self, service, result):
+        params = result if isinstance(result, Fault) else (result,)
+        self.answers[f"/xmlrpc/2/{service}"] = (200, xmlrpc.client.dumps(params, methodresponse=True).encode())
+
+    def paths(self):
+        return [path for path, _, _ in self.requests]
+
+    def body(self, path):
+        return next(json.loads(body) for p, _, body in self.requests if p == path)
+
+
+@pytest.fixture
+def fake_odoo():
+    server = FakeOdoo()
+    yield server
+    server.close()
+
+
+def make_client(fake, **options):
+    return OdooClient(fake.url, db="db", **{"username": "bob", "api_key": "key", **options})
+
+
+class TestXmlRpc:
+    async def test_dropped_connection_is_not_resent(self, fake_odoo):
+        """The standard library resends the request, which would create the record twice."""
+        fake_odoo.answers["/xmlrpc/2/object"] = lambda handler, body: None
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        with pytest.raises(OdooConnectionError):
+            await client.create("res.partner", {"name": "x"})
+        assert fake_odoo.paths() == ["/xmlrpc/2/object"]
+
+    @pytest.mark.parametrize("protocol", ["xmlrpc", "json2"])
+    async def test_hung_server_times_out(self, fake_odoo, protocol):
+        release = threading.Event()
+        for path in ("/xmlrpc/2/object", "/json/2/res.partner/create"):
+            fake_odoo.answers[path] = lambda handler, body: release.wait(10) and None
+        client = make_client(fake_odoo, protocol=protocol, timeout=0.2)
+        client._uid = 2
+
+        try:
+            with pytest.raises(OdooTimeoutError):
+                await asyncio.wait_for(client.create("res.partner", {"name": "x"}), 5)
+        finally:
+            release.set()
+        assert len(fake_odoo.requests) == 1
+
+    async def test_none_in_values_is_sent_as_none(self, fake_odoo):
+        fake_odoo.xmlrpc("object", 7)
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        assert await client.create("res.partner", {"name": "x", "phone": None}) == 7
+        params, _ = xmlrpc.client.loads(fake_odoo.requests[0][2])
+        assert params[5] == [{"name": "x", "phone": None}]
+
+    @pytest.mark.parametrize("options", [{}, {"api_key": None, "password": "secret"}])
+    async def test_missing_login_fails_instead_of_becoming_admin(self, fake_odoo, options):
+        client = make_client(fake_odoo, protocol="xmlrpc", username=None, **options)
+
+        with pytest.raises(OdooAuthenticationError, match="ODOO_USERNAME"):
+            await client.authenticate()
+        assert fake_odoo.requests == []
+
+    async def test_method_returning_none_is_a_success(self, fake_odoo):
+        """Odoo commits and then fails to encode None."""
+        fake_odoo.xmlrpc("object", Fault(1, (
+            'Traceback (most recent call last):\n  File "/usr/lib/python3.10/xmlrpc/client.py", line 527, in dump_nil\n'
+            '    raise TypeError("cannot marshal None unless allow_none is enabled")\n'
+            "TypeError: cannot marshal None unless allow_none is enabled\n"
+        )))
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        assert await client.execute("hr.leave", "action_refuse", [1]) is None
+
+    async def test_none_inside_a_result_is_an_error(self, fake_odoo):
+        fake_odoo.xmlrpc("object", Fault(1, (
+            'Traceback (most recent call last):\n  File "/usr/lib/python3.10/xmlrpc/client.py", line 570, in dump_struct\n    dump(v)\n'
+            '  File "/usr/lib/python3.10/xmlrpc/client.py", line 527, in dump_nil\n    raise TypeError\n'
+            "TypeError: cannot marshal None unless allow_none is enabled\n"
+        )))
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        with pytest.raises(OdooError):
+            await client.execute("x.report", "get_data", [1])
+
+    @pytest.mark.parametrize(("status", "expected"), [(404, OdooConnectionError), (503, OdooConnectionError), (301, OdooConnectionError)])
+    async def test_http_errors_are_odoo_errors(self, fake_odoo, status, expected):
+        fake_odoo.answers["/xmlrpc/2/object"] = (status, b"<html></html>")
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        with pytest.raises(expected):
+            await client.search_count("res.partner", [])
+
+    async def test_web_page_instead_of_xmlrpc(self, fake_odoo):
+        fake_odoo.answers["/xmlrpc/2/object"] = (200, b"<!doctype html><p>hello")
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        with pytest.raises(OdooConnectionError):
+            await client.search_count("res.partner", [])
+
+    async def test_unsendable_value(self, fake_odoo):
+        client = make_client(fake_odoo, protocol="xmlrpc")
+        client._uid = 2
+
+        with pytest.raises(OdooValidationError):
+            await client.create("res.partner", {"color": 2**40})
+
+
+class TestProtocolChoice:
+    @pytest.mark.parametrize("version_info", [[19, 0], ["saas~19", 2], [22, 0]])
+    async def test_auto_uses_json2_from_19(self, fake_odoo, version_info):
+        fake_odoo.version(*version_info)
+        fake_odoo.json2("res.partner/search_count", 3)
+        client = make_client(fake_odoo, username=None)
+
+        assert await client.search_count("res.partner", []) == 3
+        assert fake_odoo.paths() == ["/json/version", "/json/2/res.partner/search_count"]
+        _, headers, body = fake_odoo.requests[1]
+        assert headers["Authorization"] == "bearer key"
+        assert headers["X-Odoo-Database"] == "db"
+        assert json.loads(body) == {"domain": []}
+
+    @pytest.mark.parametrize("version_info", [[16, 0], [18, 0], ["saas~18", 4]])
+    async def test_auto_uses_xmlrpc_before_19(self, fake_odoo, version_info):
+        fake_odoo.xmlrpc("common", {"server_version_info": version_info})
+        fake_odoo.xmlrpc("object", 3)
+        client = make_client(fake_odoo)
+        client._uid = 2
+
+        assert await client.search_count("res.partner", []) == 3
+        assert fake_odoo.paths() == ["/json/version", "/xmlrpc/2/common", "/xmlrpc/2/object"]
+
+    async def test_auto_with_a_password_uses_xmlrpc(self, fake_odoo):
+        fake_odoo.version(19, 0)
+        fake_odoo.xmlrpc("object", 3)
+        client = make_client(fake_odoo, api_key=None, password="secret")
+        client._uid = 2
+
+        assert await client.search_count("res.partner", []) == 3
+        assert fake_odoo.paths() == ["/xmlrpc/2/object"]
+
+    async def test_auto_does_not_switch_protocol_after_a_failure(self, fake_odoo):
+        fake_odoo.version(19, 0)
+        fake_odoo.json2("res.partner/create", {"name": "builtins.ZeroDivisionError", "message": "x"}, status=500)
+        fake_odoo.xmlrpc("object", 3)
+        client = make_client(fake_odoo)
+        client._uid = 2
+
+        with pytest.raises(OdooServerError):
+            await client.create("res.partner", {"name": "x"})
+        assert "/xmlrpc/2/object" not in fake_odoo.paths()
+
+    async def test_auto_sends_what_json2_cannot_express_over_xmlrpc(self, fake_odoo):
+        fake_odoo.version(19, 0)
+        fake_odoo.xmlrpc("object", "done")
+        client = make_client(fake_odoo)
+        client._uid = 2
+
+        assert await client.execute("acme.model", "do", 5, "label") == "done"
+        assert fake_odoo.paths() == ["/json/version", "/xmlrpc/2/object"]
+
+    async def test_auto_uses_xmlrpc_when_the_signature_does_not_match(self, fake_odoo):
+        """An addon may rename the parameter of create(): Odoo refuses before running it."""
+        fake_odoo.version(19, 0)
+        refusal = {"name": "werkzeug.exceptions.UnprocessableEntity", "message": "missing a required argument: 'values'"}
+        fake_odoo.json2("acme.model/create", refusal, status=422)
+        fake_odoo.xmlrpc("object", 9)
+        client = make_client(fake_odoo)
+        client._uid = 2
+
+        assert await client.create("acme.model", {"name": "x"}) == 9
+
+    async def test_inexpressible_call_without_xmlrpc_explains_itself(self, fake_odoo):
+        fake_odoo.version(22, 0)
+        client = make_client(fake_odoo)
+        client._uid = 2
+
+        with pytest.raises(OdooValidationError, match="by name"):
+            await client.execute("acme.model", "do", 5, "label")
+
+    async def test_json2_never_falls_back(self, fake_odoo):
+        client = make_client(fake_odoo, protocol="json2")
+        client._uid = 2
+
+        with pytest.raises(OdooValidationError, match="by name"):
+            await client.execute("acme.model", "do", 5, "label")
+        assert fake_odoo.requests == []
+
+    async def test_version_is_asked_once_per_url(self, fake_odoo):
+        fake_odoo.version(20, 0)
+
+        assert await make_client(fake_odoo).server_version() == OdooVersion(20, 0, "20.0")
+        assert await make_client(fake_odoo).server_version() == OdooVersion(20, 0, "20.0")
+        assert fake_odoo.paths() == ["/json/version"]
+
+    async def test_failed_version_check_is_not_remembered(self, fake_odoo):
+        fake_odoo.answers["/json/version"] = (503, b"")
+        with pytest.raises(OdooConnectionError):
+            await make_client(fake_odoo).server_version()
+
+        fake_odoo.version("saas~18", 3)
+        assert await make_client(fake_odoo).server_version() == OdooVersion(18, 3, "saas~18.3")
+
+    @pytest.mark.parametrize("options", [{"protocol": "soap"}, {"protocol": "json2", "api_key": None}, {"timeout": 0}])
+    def test_wrong_options_fail_early(self, options):
+        with pytest.raises(ValueError):
+            OdooClient("http://x", db="db", **options)
+
+
+class TestJson2:
+    async def test_key_of_another_user_is_rejected(self, fake_odoo):
+        fake_odoo.json2("res.users/context_get", {"uid": 9})
+        fake_odoo.json2("res.users/read", [{"id": 9, "login": "alice"}])
+
+        with pytest.raises(OdooAuthenticationError, match="another Odoo user"):
+            await make_client(fake_odoo, protocol="json2").search_count("res.partner", [])
+        assert "/json/2/res.partner/search_count" not in fake_odoo.paths()
+
+    async def test_login_is_optional(self, fake_odoo):
+        fake_odoo.json2("res.users/context_get", {"uid": 9})
+
+        assert await make_client(fake_odoo, protocol="json2", username=None).authenticate() == 9
+
+    @pytest.mark.parametrize(("vals_list", "expected"), [({"name": "x"}, 7), ([{"name": "x"}], [7])])
+    async def test_create_returns_what_xmlrpc_returns(self, fake_odoo, vals_list, expected):
+        fake_odoo.json2("res.partner/create", [7])
+        client = make_client(fake_odoo, protocol="json2", username=None)
+
+        assert await client.execute("res.partner", "create", vals_list) == expected
+
+    async def test_server_without_json2(self, fake_odoo):
+        client = make_client(fake_odoo, protocol="json2", username=None)
+
+        with pytest.raises(OdooConnectionError, match="Odoo 19"):
+            await client.search_count("res.partner", [])
+
+    @pytest.mark.parametrize(("method", "args", "kwargs", "expected"), [
+        ("search_read", ([],), {"limit": 5, "context": {"lang": "es_ES"}}, {"domain": [], "limit": 5, "context": {"lang": "es_ES"}}),
+        ("read", ([1, 2], ["name"]), {}, {"ids": [1, 2], "fields": ["name"]}),
+        ("read", (1,), {}, {"ids": [1]}),
+        ("write", ([1], {"name": None}), {"context": None}, {"ids": [1], "vals": {"name": None}}),
+        ("action_confirm", ([4],), {}, {"ids": [4]}),
+        ("action_confirm", (4,), {"force": True}, {"ids": [4], "force": True}),
+        ("context_get", (), {}, {}),
+    ])
+    def test_named_arguments(self, method, args, kwargs, expected):
+        assert named_arguments(method, args, kwargs) == expected
+
+    def test_repeated_argument(self):
+        with pytest.raises(OdooValidationError, match="fields"):
+            named_arguments("read", ([1], ["name"]), {"fields": ["name"]})
+
+
+class TestReadGroup:
+    async def test_from_19_the_new_method_gives_the_classic_shape(self, fake_odoo):
+        """Odoo 20 reuses the name read_group for a method with other arguments."""
+        fake_odoo.version(20, 0)
+        fake_odoo.json2("sale.order/fields_get", {"date_order": {"type": "datetime"}, "amount_total": {"aggregator": "sum"}, "name": {}})
+        march = ["2025-03-01 00:00:00", "March 2025"]
+        fake_odoo.json2("sale.order/formatted_read_group", [{
+            "date_order:month": march, "user_id": [2, "Bob"], "__count": 3, "amount_total:sum": 10.0, "amount_tax:max": 1.5,
+            "__extra_domain": ["&", "&", ["date_order", ">=", march[0]], ["date_order", "<", "2025-04-01 00:00:00"], ["user_id", "=", 2]],
+        }])
+        client = make_client(fake_odoo, username=None)
+
+        rows = await client.read_group(
+            "sale.order", [["state", "=", "sale"]], ["amount_total", "top:max(amount_tax)", "name"], ["date_order", "user_id"],
+            limit=1, orderby="amount_total desc, date_order",
+        )
+
+        assert rows == [{
+            "date_order": "March 2025", "user_id": [2, "Bob"], "__count": 3, "amount_total": 10.0, "top": 1.5,
+            "__domain": [
+                "&", "&", ["date_order", ">=", march[0]], ["date_order", "<", "2025-04-01 00:00:00"], ["user_id", "=", 2],
+                ["state", "=", "sale"],
+            ],
+            "__range": {"date_order": {"from": march[0], "to": "2025-04-01 00:00:00"}},
+        }]
+        sent = fake_odoo.body("/json/2/sale.order/formatted_read_group")
+        assert sent["groupby"] == ["date_order:month", "user_id"]
+        assert sent["aggregates"] == ["__count", "amount_total:sum", "amount_tax:max"]
+        assert sent["order"] == "amount_total:sum desc, date_order:month"
+
+    async def test_records_without_a_date(self, fake_odoo):
+        fake_odoo.version(19, 0)
+        fake_odoo.json2("sale.order/formatted_read_group", [{"d:month": False, "__count": 1, "__extra_domain": [["d", "=", False]]}])
+
+        rows = await make_client(fake_odoo, username=None).read_group("sale.order", [], [], ["d:month"])
+
+        assert rows == [{"d:month": False, "__count": 1, "__domain": [["d", "=", False]], "__range": {"d:month": False}}]
+
+
+class TestSettings:
+    @pytest.fixture
+    def missing(self, monkeypatch, capsys):
+        for name in ("ODOO_API_KEY", "ODOO_USERNAME", "ODOO_PASSWORD", "ODOO_PROTOCOL"):
+            monkeypatch.delenv(name, raising=False)
+
+        def run(**env):
+            for name, value in env.items():
+                monkeypatch.setenv(name, value)
+            try:
+                validate_settings(Settings(oauth_dev_mode=True))
+            except SystemExit:
+                return capsys.readouterr().err
+            return ""
+
+        return run
+
+    def test_login_is_required_for_xmlrpc(self, missing):
+        assert "ODOO_USERNAME" in missing(ODOO_API_KEY="k")
+
+    def test_json2_needs_no_login(self, missing):
+        assert missing(ODOO_API_KEY="k", ODOO_PROTOCOL="json2") == ""
+
+    def test_json2_needs_a_key(self, missing):
+        assert "ODOO_API_KEY" in missing(ODOO_PASSWORD="p", ODOO_USERNAME="bob", ODOO_PROTOCOL="json2")
+
+    @pytest.mark.parametrize("env", [{"ODOO_PROTOCOL": "soap"}, {"ODOO_TIMEOUT_SECONDS": "0"}])
+    def test_wrong_values_are_rejected(self, missing, env):
+        with pytest.raises(ValueError):
+            missing(**env)
+
+
 # =============================================================================
 # Concurrency Safety Tests (TDD - Feedback 4.3)
 # =============================================================================
@@ -134,6 +627,7 @@ class TestOdooClientConcurrency:
             database="test_db",
             username="test",
             api_key="test_key",
+            protocol="xmlrpc",
         )
         client._uid = 1  # Pre-authenticate
 
@@ -172,6 +666,7 @@ class TestOdooClientConcurrency:
             database="test_db",
             username="test",
             api_key="test_key",
+            protocol="xmlrpc",
         )
 
         # The _uid should be protected by asyncio.Lock
@@ -187,6 +682,7 @@ class TestOdooClientConcurrency:
             database="test_db",
             username="test",
             api_key="test_key",
+            protocol="xmlrpc",
         )
         client._uid = 1  # Pre-authenticate
 
@@ -234,6 +730,7 @@ class TestOdooClientWithMocking:
             database="mock_db",
             username="mock_user",
             api_key="mock_key",
+            protocol="xmlrpc",
         )
 
         # Pre-authenticate
@@ -292,7 +789,7 @@ class TestOdooClientWithMocking:
         # When mocking _run_in_executor, we need to raise the mapped exception
         # since we're bypassing the error handling in the original method
         async def mock_run(*args):
-            fault = Fault(1, "ValidationError: Leave request overlaps with existing")
+            fault = Fault(2, "Leave request overlaps with existing")
             raise map_odoo_fault(fault)
 
         mock_odoo_client._run_in_executor = mock_run

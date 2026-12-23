@@ -1,7 +1,9 @@
 """Configuration management for Odoo MCP Server."""
 
 import sys
+from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 # =============================================================================
@@ -170,6 +172,11 @@ class Settings(BaseSettings):
     odoo_api_key: str | None = None
     odoo_username: str | None = None
     odoo_password: str | None = None
+    # Seconds without an answer before a call to Odoo is given up.
+    odoo_timeout_seconds: float = Field(default=60.0, gt=0)
+    # "auto" uses JSON-2 on Odoo 19+ with an API key and XML-RPC otherwise (see
+    # odoo/client.py). XML-RPC needs ODOO_USERNAME; JSON-2 needs an API key and no login.
+    odoo_protocol: Literal["auto", "xmlrpc", "json2"] = "auto"
 
     # OAuth 2.1 Configuration (Google OAuth)
     # Provider: "google" or "custom"
@@ -328,8 +335,14 @@ def validate_settings(settings: Settings) -> None:
         missing.append("ODOO_URL")
     if not settings.odoo_db:
         missing.append("ODOO_DB")
-    if not settings.odoo_api_key and not settings.odoo_password:
-        missing.append("ODOO_API_KEY (or ODOO_PASSWORD)")
+    if settings.odoo_protocol == "json2":
+        if not settings.odoo_api_key:
+            missing.append("ODOO_API_KEY (ODOO_PROTOCOL=json2 accepts no password)")
+    else:
+        if not settings.odoo_api_key and not settings.odoo_password:
+            missing.append("ODOO_API_KEY (or ODOO_PASSWORD)")
+        if not settings.odoo_username:
+            missing.append("ODOO_USERNAME (optional only with ODOO_PROTOCOL=json2)")
 
     if not settings.oauth_dev_mode and not settings.yolo_mode:
         if not settings.oauth_client_id:
