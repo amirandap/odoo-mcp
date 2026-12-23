@@ -10,7 +10,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 state="${ODOO_MATRIX_STATE:-$root/.odoo-matrix}"
-addons="${ODOO_MATRIX_ADDONS:-$root/odoo_addons}"
+addons="${ODOO_MATRIX_ADDONS:-}" # optional extra addons directory
 modules="${ODOO_MATRIX_MODULES:-hr,hr_holidays,sale_management,account,contacts}"
 net=odoo-matrix
 
@@ -25,8 +25,9 @@ run_odoo() { # version, docker-args..., -- odoo-args...
   local v="$1"; shift
   local dargs=()
   while [ "$1" != "--" ]; do dargs+=("$1"); shift; done; shift
+  [ -z "$addons" ] || dargs+=(-v "$addons:/mnt/extra-addons:ro")
   docker run "${dargs[@]}" --network "$net" -e HOST="$net-db" -e USER=odoo -e PASSWORD=odoo \
-    -v "$addons:/mnt/extra-addons:ro" "odoo:$v.0" "$@"
+    "odoo:$v.0" "$@"
 }
 
 up() {
@@ -34,6 +35,11 @@ up() {
   [ "$v" -ge 19 ] && demo=(--with-demo)
   if ! docker exec "$net-db" psql -U odoo -lqt postgres | cut -d'|' -f1 | grep -qw "odoo$v"; then
     run_odoo "$v" --rm -- odoo -d "odoo$v" -i "$modules" "${demo[@]}" --stop-after-init >"$state/$v.init.log" 2>&1
+    if ! docker exec "$net-db" psql -U odoo -d "odoo$v" -qtc "select 1 from res_users limit 1" >/dev/null 2>&1; then
+      docker exec "$net-db" dropdb -U odoo --if-exists "odoo$v"
+      echo "odoo $v: init failed, see $state/$v.init.log" >&2
+      return 1
+    fi
   fi
   if [ ! -s "$state/$v.json" ]; then
     run_odoo "$v" --rm -i -- odoo shell -d "odoo$v" --no-http <"$here/seed.py" 2>"$state/$v.seed.log" \
